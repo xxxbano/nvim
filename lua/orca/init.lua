@@ -1,11 +1,12 @@
 -- Browse Orca (the agent IDE) from Neovim: a list of bots, worktrees and
 -- agent sessions on the left, the details of the selected one on the right.
 --
--- It only runs Orca's read-only commands, so it never changes or messages an agent.
+-- It changes nothing in Orca, except that `m` sends the message you write to an agent.
 --
 --   :Orca or <leader>o   open (or return to) the browser
 --   <CR>                 show details       r   refresh
 --   <Tab> / <S-Tab>      next / previous    q   close
+--   m                    write a message to the agent or bot; <C-s> sends it, :q drops it
 
 local M = {}
 
@@ -16,6 +17,8 @@ M.config = {
   -- Newest conversation entries to show for an agent (Orca allows at most 100).
   messages = 40,
   timeout_ms = 15000,
+  -- How often to refresh while the shown agent is working, or was just sent a message.
+  follow_ms = 3000,
   -- Orca runtimes to read. `data` is a profile folder; without it Orca picks its default one.
   sources = { { name = 'app' } },
 }
@@ -32,7 +35,7 @@ local STATES = {
 }
 
 -- Everything about the open browser. `items` maps a list line to what is on it.
-local ui = { items = {}, list_request = 0, detail_request = 0 }
+local ui = { items = {}, list_request = 0, detail_request = 0, follow = 0 }
 
 -- ── Running commands ─────────────────────────────────────────────────────────
 
@@ -278,6 +281,7 @@ local function open_detail_window()
     vim.bo[ui.detail_buf].filetype = 'markdown'
     vim.keymap.set('n', 'q', M.close, { buffer = ui.detail_buf, nowait = true, desc = 'Close Orca' })
     vim.keymap.set('n', 'r', M.refresh, { buffer = ui.detail_buf, nowait = true, desc = 'Refresh Orca' })
+    vim.keymap.set('n', 'm', function() M.message(ui.shown_item) end, { buffer = ui.detail_buf, nowait = true, desc = 'Message this agent' })
   end
   if not valid_win(ui.detail_win) then
     ui.detail_win = vim.api.nvim_open_win(ui.detail_buf, false, { split = 'right', win = ui.list_win })
@@ -291,7 +295,7 @@ end
 ---Show an item in the detail window. `keep_view` leaves the scroll position alone.
 local function show(item, keep_view)
   open_detail_window()
-  ui.shown = item.key
+  ui.shown, ui.shown_item = item.key, item
   ui.detail_request = ui.detail_request + 1
   local request = ui.detail_request
   if not keep_view then
@@ -302,10 +306,14 @@ local function show(item, keep_view)
     -- Another item was selected, or the browser was closed, while this one loaded.
     if request ~= ui.detail_request or not valid_win(ui.detail_win) then return end
     set_winbar(ui.detail_win, item.label .. (item.state and ' · ' .. item.state or ''))
-    local view = vim.api.nvim_win_call(ui.detail_win, vim.fn.winsaveview)
+    local view, at_bottom
+    vim.api.nvim_win_call(ui.detail_win, function()
+      view, at_bottom = vim.fn.winsaveview(), vim.fn.line 'w$' == vim.fn.line '$'
+    end)
     set_lines(ui.detail_buf, p.lines)
     vim.api.nvim_win_call(ui.detail_win, function()
-      if keep_view then
+      -- Someone reading the end of a conversation wants to see what is added to it.
+      if keep_view and not (at_end and at_bottom) then
         vim.fn.winrestview(view)
       else
         vim.cmd('normal! ' .. (at_end and 'Gzb' or 'gg'))
@@ -448,13 +456,93 @@ local function render_list(loaded)
   if target or first then vim.api.nvim_win_set_cursor(ui.list_win, { target or first, 0 }) end
 end
 
+-- ── Messages ─────────────────────────────────────────────────────────────────
+
+---Find where a message to this item goes, then call `done(args)` or `done(nil, reason)`.
+local function find_address(item, done)
+  local data = item.data
+  if item.kind == 'worktree' then return done(nil, 'Select an agent session or a bot to write to') end
+  if item.kind == 'bot' then
+    return orca(item.source, { 'bot', 'chats', '--bot', data.name }, function(result, err)
+      for _, chat in ipairs(result and result.chats or {}) do
+        if chat.home then return done { 'agent', 'send', '--id', chat.id } end
+      end
+      done(nil, err or data.name .. ' has no open Home chat')
+    end)
+  end
+  if data.kind == 'chat' and data.orcaSessionId then return done { 'agent', 'send', '--id', data.orcaSessionId } end
+  -- Orca takes messages by session only for chats; a terminal agent is typed to.
+  if data.terminalHandle then return done { 'terminal', 'send', '--terminal', data.terminalHandle, '--enter' } end
+  done(nil, 'Orca gives no way to write to this agent; it may be asleep')
+end
+
+local function has_draft() return valid_buf(ui.message_buf) and vim.trim(table.concat(vim.api.nvim_buf_get_lines(ui.message_buf, 0, -1, false), '')) ~= '' end
+
+---Send the message in `buf`. It stays open, text and all, unless Orca accepts it.
+local function send(item, buf)
+  local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n'))
+  if text == '' or not vim.bo[buf].modifiable then return end
+  vim.cmd 'stopinsert'
+  vim.bo[buf].modifiable = false -- no second send while this one is on its way
+  local function failed(err)
+    if valid_buf(buf) then vim.bo[buf].modifiable = true end
+    vim.notify('Orca: ' .. err, vim.log.levels.ERROR)
+  end
+  find_address(item, function(args, reason)
+    if not args then return failed(reason) end
+    orca(item.source, vim.list_extend(args, { '--text=' .. text }), function(result, err, code)
+      -- Without an error code Orca itself did not answer, so the message may have arrived.
+      if not result then return failed(err .. (code and '' or '. The message may have been sent; check before sending again')) end
+      if valid_buf(buf) then vim.api.nvim_buf_delete(buf, { force = true }) end
+      vim.notify('Sent to ' .. item.label)
+      if ui.shown == item.key then ui.follow = 5 end
+      M.refresh()
+    end)
+  end)
+end
+
+---Open a small window under the details to write a message to an item.
+function M.message(item)
+  if valid_buf(ui.message_buf) then
+    local win = vim.fn.win_findbuf(ui.message_buf)[1]
+    if win then return vim.api.nvim_set_current_win(win) end
+  end
+  if not item then return end
+  if item.kind == 'worktree' then return vim.notify('Orca: select an agent session or a bot to write to', vim.log.levels.WARN) end
+  if ui.shown ~= item.key or not valid_win(ui.detail_win) then show(item) end
+  local buf = vim.api.nvim_create_buf(false, true)
+  ui.message_buf = buf
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].filetype = 'markdown'
+  local win = vim.api.nvim_open_win(buf, true, { split = 'below', win = ui.detail_win, height = 8 })
+  local wo = vim.wo[win][0]
+  wo.number, wo.relativenumber, wo.signcolumn, wo.wrap, wo.linebreak = false, false, 'no', true, true
+  set_winbar(win, 'To ' .. item.label .. ' · Ctrl-s send  :q cancel')
+  vim.keymap.set({ 'n', 'i' }, '<C-s>', function() send(item, buf) end, { buffer = buf, desc = 'Send to Orca' })
+  vim.cmd 'startinsert'
+end
+
 -- ── Commands ─────────────────────────────────────────────────────────────────
 
-function M.refresh()
+---Refresh once more in a moment if there is something to wait for in the shown agent.
+local function follow(item)
+  if ui.follow == 0 and item.state ~= 'working' then return end
+  ui.follow = math.max(0, ui.follow - 1)
+  local request = ui.list_request
+  vim.defer_fn(function()
+    -- Any refresh or close since then has taken over.
+    if request ~= ui.list_request or not valid_win(ui.list_win) then return end
+    -- Do not keep asking Orca while the user is in another tab.
+    if vim.api.nvim_win_get_tabpage(ui.list_win) ~= vim.api.nvim_get_current_tabpage() then return follow(item) end
+    M.refresh { quiet = true }
+  end, M.config.follow_ms)
+end
+
+function M.refresh(opts)
   if not valid_win(ui.list_win) then return end
   ui.list_request = ui.list_request + 1
   local request, loaded, jobs = ui.list_request, {}, {}
-  set_winbar(ui.list_win, 'Orca · loading…')
+  if not (opts and opts.quiet) then set_winbar(ui.list_win, 'Orca · loading…') end
   for i, source in ipairs(M.config.sources) do
     table.insert(jobs, function(finish)
       load_source(source, function(got)
@@ -465,19 +553,27 @@ function M.refresh()
   end
   all(jobs, function()
     if request ~= ui.list_request or not valid_win(ui.list_win) then return end
-    set_winbar(ui.list_win, 'Orca · ⏎ details  r refresh  q close')
+    set_winbar(ui.list_win, '⏎ details  m message  r refresh  q close')
     render_list(loaded)
     if not (ui.shown and valid_win(ui.detail_win)) then return end
     for _, item in pairs(ui.items) do
-      if item.key == ui.shown then return show(item, true) end
+      if item.key == ui.shown then
+        show(item, true)
+        return follow(item)
+      end
     end
   end)
 end
 
 function M.close()
+  if has_draft() then
+    vim.notify('Orca: a message is not sent yet; send it with Ctrl-s or drop it with :q', vim.log.levels.WARN)
+    return M.message(ui.shown_item)
+  end
   local tab = valid_win(ui.list_win) and vim.api.nvim_win_get_tabpage(ui.list_win)
   -- Makes answers that are still on their way be ignored.
   ui.list_request, ui.detail_request, ui.shown = ui.list_request + 1, ui.detail_request + 1, nil
+  ui.shown_item, ui.follow = nil, 0
   if tab and #vim.api.nvim_list_tabpages() > 1 then
     vim.cmd(vim.api.nvim_tabpage_get_number(tab) .. 'tabclose')
   else
@@ -508,6 +604,7 @@ function M.open()
     end, 'Show details')
     map('<Tab>', function() move(1) end, 'Next item')
     map('<S-Tab>', function() move(-1) end, 'Previous item')
+    map('m', function() M.message(item_at_cursor()) end, 'Message this agent')
     map('r', M.refresh, 'Refresh Orca')
     map('q', M.close, 'Close Orca')
   end
